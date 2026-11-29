@@ -16,13 +16,16 @@ func ConnectDatabase() {
 	if dsn == "" {
 		log.Fatal("ENV variable belum diisi")
 	}
-	database, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	database, err := gorm.Open(postgres.New(postgres.Config{
+		DSN:                  dsn,
+		PreferSimpleProtocol: true,
+	}), &gorm.Config{})
 
-	if err != nil{
+	if err != nil {
 		log.Fatal("Gagal koneksi ke database : ", err)
 	}
-	err = database.AutoMigrate(&models.Product{}, &models.User{})
-	if err !=nil{
+	err = database.AutoMigrate(&models.Product{}, &models.User{}, &models.Order{})
+	if err != nil {
 		log.Fatal("gagal migrate database : ", err)
 	}
 

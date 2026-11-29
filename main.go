@@ -38,9 +38,12 @@ func main(){
 			protected.PUT("/products/:id", controllers.UpdateProduct)
 			protected.DELETE("/products/:id", controllers.DeleteProduct)
 
+			protected.POST("/order", controllers.CreateOrderProduct)
+			protected.GET("/order/:id", controllers.GetOrderById)
+			protected.GET("/order", controllers.GetAllOrderByUser)
+			protected.PUT("/order/:id/cancel", controllers.CancelOrder)
 		}
 	}
-
 	server.Run(":8080")
 }
 
