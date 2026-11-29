@@ -13,7 +13,8 @@ type Product struct {
 	Description string  `json:"description" binding:"required"`
 	Price       float64 `json:"price" binding:"required"`
 	Stock       int     `json:"stock" binding:"required"`
-	UserID	  	int    `json:"user_id"`
+	UserID	  	int     `json:"user_id"`
+    User        User    `gorm:"foreignKey:UserID" json:"-"`
 	DateTime    time.Time `json:"datetime" binding:"required"`
 }
 

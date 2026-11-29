@@ -5,6 +5,7 @@ import (
 	"log"
 	"order-service/config"
 	"order-service/controllers"
+	"order-service/middleware"
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
@@ -22,11 +23,22 @@ func main(){
 	api:=server.Group("/api")
 	{
 
-		api.POST("/products", controllers.CreateProduct)
 		api.GET("/products", controllers.GetProducts)
 		api.GET("/products/:id", controllers.GetProductById)
-		api.PUT("/products/:id", controllers.UpdateProduct)
-		api.DELETE("/products/:id", controllers.DeleteProduct)
+		
+
+		api.POST("/auth/register", controllers.RegisterUser)
+		api.POST("/auth/login", controllers.LoginUser)
+
+		protected := api.Group("/")
+		protected.Use(middleware.RequiredAuth())
+		{
+			protected.GET("/auth/me", controllers.GetCurrentUser)
+			protected.POST("/products", controllers.CreateProduct)
+			protected.PUT("/products/:id", controllers.UpdateProduct)
+			protected.DELETE("/products/:id", controllers.DeleteProduct)
+
+		}
 	}
 
 	server.Run(":8080")

@@ -9,7 +9,10 @@ import (
 )
 
 func CreateProduct(context *gin.Context) {
+	userID,_ := context.Get("userID")
+
 	var product models.Product
+
 	err := context.ShouldBindJSON(&product);
 	if err != nil {
 		context.JSON(http.StatusBadRequest, gin.H{
@@ -18,7 +21,7 @@ func CreateProduct(context *gin.Context) {
 		return
 	}
 
-	product.UserID = 1
+	product.UserID = userID.(int)
 
 	config.DB.Create(&product)
 	context.JSON(http.StatusCreated, gin.H{
@@ -56,6 +59,7 @@ func GetProductById(context *gin.Context) {
 }
 
 func UpdateProduct(context *gin.Context) {
+	userID,_ := context.Get("userID")
 	var product models.Product
 
 	productId := context.Param("id")
@@ -64,6 +68,13 @@ func UpdateProduct(context *gin.Context) {
 	if productData != nil {
 		context.JSON(http.StatusNotFound, gin.H{
 			"error": "product tidak ditemukan",
+		})
+		return
+	}
+
+	if product.UserID != userID.(int){
+		context.JSON(http.StatusForbidden, gin.H{
+			"error": "kamu tidak bisa update produk user lain",
 		})
 		return
 	}
@@ -84,6 +95,7 @@ func UpdateProduct(context *gin.Context) {
 }
 
 func DeleteProduct(context *gin.Context){
+	userID,_ := context.Get("userID")
 	var product models.Product
 
 	productId := context.Param("id")
@@ -92,6 +104,12 @@ func DeleteProduct(context *gin.Context){
 	if productData != nil {
 		context.JSON(http.StatusNotFound, gin.H{
 			"error": "product tidak ditemukan",
+		})
+		return
+	}
+	if product.UserID != userID.(int){
+		context.JSON(http.StatusForbidden, gin.H{
+			"error": "kamu tidak bisa menghapus produk user lain",
 		})
 		return
 	}
