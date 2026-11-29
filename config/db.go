@@ -24,7 +24,12 @@ func ConnectDatabase() {
 	if err != nil {
 		log.Fatal("Gagal koneksi ke database : ", err)
 	}
-	err = database.AutoMigrate(&models.Product{}, &models.User{}, &models.Order{})
+	err = database.AutoMigrate(
+		&models.Product{},
+		&models.User{},
+		&models.Order{},
+		&models.OrderItem{},
+	)
 	if err != nil {
 		log.Fatal("gagal migrate database : ", err)
 	}

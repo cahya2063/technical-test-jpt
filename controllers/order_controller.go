@@ -1,329 +1,294 @@
-
 package controllers
 
 import (
-    "fmt"
-    "net/http"
-    "order-service/config"
-    "order-service/models"
-    "time"
-
 	"errors"
-    "github.com/gin-gonic/gin"
-    "gorm.io/gorm"
-    "gorm.io/gorm/clause"
+	"fmt"
+	"net/http"
+	"order-service/config"
+	"order-service/models"
+	"sort"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
+var (
+	errInsufficientStock = errors.New("stok produk tidak mencukupi")
+	errOrderNotOwned     = errors.New("order tidak ditemukan")
+	errOrderCancelled    = errors.New("order sudah dibatalkan")
+	errOrderNotPending   = errors.New("order tidak dapat dibatalkan")
+	errOrderHasNoItems   = errors.New("order tidak memiliki item")
+)
+
+type OrderItemInput struct {
+	ProductID uint `json:"productId" binding:"required"`
+	Quantity  int  `json:"quantity" binding:"required"`
+}
+
 type OrderInput struct {
-    Quantity  int  `json:"quantity" binding:"required"`
-    ProductID uint `json:"productId" binding:"required"`
+	Items []OrderItemInput `json:"items" binding:"required,min=1,dive"`
 }
 
 func CreateOrderProduct(context *gin.Context) {
-    userID, exists := context.Get("userID")
+	userIDValue, exists := context.Get("userID")
+	if !exists {
+		context.JSON(http.StatusUnauthorized, gin.H{"error": "User tidak ditemukan"})
+		return
+	}
 
-    if !exists {
-        context.JSON(http.StatusUnauthorized, gin.H{
-            "error": "User tidak ditemukan",
-        })
-        return
-    }
+	userID, ok := userIDValue.(int)
+	if !ok {
+		context.JSON(http.StatusInternalServerError, gin.H{"error": "Format userID tidak valid"})
+		return
+	}
 
-    var input OrderInput
+	var input OrderInput
+	if err := context.ShouldBindJSON(&input); err != nil {
+		context.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if len(input.Items) == 0 {
+		context.JSON(http.StatusBadRequest, gin.H{"error": "Order harus memiliki minimal satu produk"})
+		return
+	}
 
-    // Validasi request body
-    if err := context.ShouldBindJSON(&input); err != nil {
-        context.JSON(http.StatusBadRequest, gin.H{
-            "error": err.Error(),
-        })
-        return
-    }
+	// Jika productId yang sama dikirim lebih dari sekali, gabungkan quantity-nya.
+	quantities := make(map[uint]int, len(input.Items))
+	for _, item := range input.Items {
+		if item.ProductID == 0 {
+			context.JSON(http.StatusBadRequest, gin.H{"error": "productId harus lebih dari 0"})
+			return
+		}
+		if item.Quantity <= 0 {
+			context.JSON(http.StatusBadRequest, gin.H{"error": "Quantity harus lebih dari 0"})
+			return
+		}
+		quantities[item.ProductID] += item.Quantity
+	}
 
-    // Validasi quantity
-    if input.Quantity <= 0 {
-        context.JSON(http.StatusBadRequest, gin.H{
-            "error": "Quantity harus lebih dari 0",
-        })
-        return
-    }
+	// Selalu kunci produk menurut urutan ID yang sama agar transaksi paralel
+	// memiliki risiko deadlock yang lebih rendah.
+	productIDs := make([]uint, 0, len(quantities))
+	for productID := range quantities {
+		productIDs = append(productIDs, productID)
+	}
+	sort.Slice(productIDs, func(i, j int) bool {
+		return productIDs[i] < productIDs[j]
+	})
 
-    // Generate order code
-    CodeOrder := fmt.Sprintf(
-        "OR-%sP%dU%d",
-        time.Now().Format("20060102"),
-        input.ProductID,
-        userID.(int),
-    )
+	var order models.Order
+	err := config.DB.Transaction(func(tx *gorm.DB) error {
+		order = models.Order{
+			UserID: userID,
+			Status: "pending",
+		}
+		if err := tx.Create(&order).Error; err != nil {
+			return err
+		}
 
-    var orderData models.Order
+		// ID order sudah tersedia setelah insert, sehingga dapat dipakai sebagai
+		// bagian kode yang unik tanpa bergantung pada productId tertentu.
+		order.OrderCode = fmt.Sprintf("OR-%s-%d", time.Now().Format("20060102"), order.ID)
+		if err := tx.Model(&order).Update("order_code", order.OrderCode).Error; err != nil {
+			return err
+		}
 
-    // Database transaction
-    err := config.DB.Transaction(func(tx *gorm.DB) error {
+		for _, productID := range productIDs {
+			var product models.Product
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&product, productID).Error; err != nil {
+				return err
+			}
 
-        // Ambil produk dan kunci row selama transaksi
-        var product models.Product
+			quantity := quantities[productID]
+			if product.Stock < quantity {
+				return errInsufficientStock
+			}
 
-        if err := tx.Clauses(clause.Locking{
-            Strength: "UPDATE",
-        }).First(&product, input.ProductID).Error; err != nil {
-            return err
-        }
+			product.Stock -= quantity
+			if err := tx.Model(&product).Update("stock", product.Stock).Error; err != nil {
+				return err
+			}
 
-        // Periksa ketersediaan stok
-        if product.Stock < input.Quantity {
-            return fmt.Errorf("stok produk tidak mencukupi")
-        }
+			item := models.OrderItem{
+				OrderID:   order.ID,
+				ProductID: productID,
+				Quantity:  quantity,
+			}
+			if err := tx.Omit("Product").Create(&item).Error; err != nil {
+				return err
+			}
+		}
 
-        // Kurangi stok produk
-        product.Stock -= input.Quantity
+		return nil
+	})
 
-        if err := tx.Save(&product).Error; err != nil {
-            return err
-        }
+	if err != nil {
+		switch {
+		case errors.Is(err, errInsufficientStock):
+			context.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			context.JSON(http.StatusNotFound, gin.H{"error": "Produk tidak ditemukan"})
+		default:
+			context.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal melakukan order"})
+		}
+		return
+	}
 
-        // Buat data order
-        orderData = models.Order{
-            OrderCode: CodeOrder,
-            Quantity:  input.Quantity,
-            UserID:    userID.(int),
-            ProductID: int(input.ProductID),
-        }
-
-        // Simpan order ke database
-        if err := tx.Create(&orderData).Error; err != nil {
-            return err
-        }
-
-        return nil
-    })
-
-    // Jika transaksi gagal
-    if err != nil {
-        if err.Error() == "stok produk tidak mencukupi" {
-            context.JSON(http.StatusBadRequest, gin.H{
-                "error": err.Error(),
-            })
-            return
-        }
-
-        if err == gorm.ErrRecordNotFound {
-            context.JSON(http.StatusNotFound, gin.H{
-                "error": "Produk tidak ditemukan",
-            })
-            return
-        }
-
-        context.JSON(http.StatusInternalServerError, gin.H{
-            "error": "Gagal melakukan order",
-        })
-        return
-    }
-
-    // Jika berhasil, ambil kembali data order beserta relasinya
 	var result models.Order
-
 	if err := config.DB.
 		Preload("User").
-		Preload("Product").
-		First(&result, orderData.ID).Error; err != nil {
-
+		Preload("Items.Product").
+		First(&result, order.ID).Error; err != nil {
 		context.JSON(http.StatusInternalServerError, gin.H{
 			"error": "Order berhasil dibuat, tetapi gagal mengambil detail order",
 		})
 		return
 	}
 
-	// Kirim response
 	context.JSON(http.StatusCreated, gin.H{
 		"message": "Berhasil melakukan order",
 		"order":   result,
 	})
 }
 
-
-
 func GetOrderById(context *gin.Context) {
-    var order models.Order
+	var order models.Order
 
-    userID, exists := context.Get("userID")
+	userID, exists := context.Get("userID")
+	if !exists {
+		context.JSON(http.StatusUnauthorized, gin.H{"error": "User tidak ditemukan"})
+		return
+	}
 
-    if !exists {
-        context.JSON(http.StatusUnauthorized, gin.H{
-            "error": "User tidak ditemukan",
-        })
-        return
-    }
+	err := config.DB.
+		Preload("Items.Product").
+		Where("id = ? AND user_id = ?", context.Param("id"), userID).
+		First(&order).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			context.JSON(http.StatusNotFound, gin.H{"error": "Order tidak ditemukan"})
+			return
+		}
 
-    orderId := context.Param("id")
+		context.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal mengambil data order"})
+		return
+	}
 
-    err := config.DB.
-        Where("id = ? AND user_id = ?", orderId, userID).
-        First(&order).Error
-
-    if err != nil {
-        if errors.Is(err, gorm.ErrRecordNotFound) {
-            context.JSON(http.StatusNotFound, gin.H{
-                "error": "Order tidak ditemukan",
-            })
-            return
-        }
-
-        context.JSON(http.StatusInternalServerError, gin.H{
-            "error": "Gagal mengambil data order",
-        })
-        return
-    }
-
-    context.JSON(http.StatusOK, gin.H{
-        "message": "Detail order product berhasil diambil",
-        "order":   order,
-    })
+	context.JSON(http.StatusOK, gin.H{
+		"message": "Detail order product berhasil diambil",
+		"order":   order,
+	})
 }
-
 
 func GetAllOrderByUser(context *gin.Context) {
-    var orders []models.Order
+	var orders []models.Order
 
-    // Ambil userID dari middleware
-    userID, exists := context.Get("userID")
+	userID, exists := context.Get("userID")
+	if !exists {
+		context.JSON(http.StatusUnauthorized, gin.H{"error": "User tidak ditemukan"})
+		return
+	}
 
-    if !exists {
-        context.JSON(http.StatusUnauthorized, gin.H{
-            "error": "User tidak ditemukan",
-        })
-        return
-    }
+	err := config.DB.
+		Preload("Items.Product").
+		Where("user_id = ?", userID).
+		Order("created_at DESC").
+		Find(&orders).Error
+	if err != nil {
+		context.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal mengambil data order"})
+		return
+	}
 
-    // Ambil semua order milik user
-    err := config.DB.
-        Where("user_id = ?", userID).
-        Order("created_at DESC").
-        Find(&orders).Error
-
-    if err != nil {
-        context.JSON(http.StatusInternalServerError, gin.H{
-            "error": "Gagal mengambil data order",
-        })
-        return
-    }
-
-    context.JSON(http.StatusOK, gin.H{
-        "message": "Daftar order berhasil diambil",
-        "total":   len(orders),
-        "orders":  orders,
-    })
+	context.JSON(http.StatusOK, gin.H{
+		"message": "Daftar order berhasil diambil",
+		"total":   len(orders),
+		"orders":  orders,
+	})
 }
 
-
 func CancelOrder(context *gin.Context) {
-    userID, exists := context.Get("userID")
+	userIDValue, exists := context.Get("userID")
+	if !exists {
+		context.JSON(http.StatusUnauthorized, gin.H{"error": "User tidak ditemukan"})
+		return
+	}
 
-    if !exists {
-        context.JSON(http.StatusUnauthorized, gin.H{
-            "error": "User tidak ditemukan",
-        })
-        return
-    }
+	userID, ok := userIDValue.(int)
+	if !ok {
+		context.JSON(http.StatusInternalServerError, gin.H{"error": "Format userID tidak valid"})
+		return
+	}
 
-    // Validasi tipe userID
-    uid, ok := userID.(int)
-    if !ok {
-        context.JSON(http.StatusInternalServerError, gin.H{
-            "error": "Format userID tidak valid",
-        })
-        return
-    }
+	orderID := context.Param("id")
+	err := config.DB.Transaction(func(tx *gorm.DB) error {
+		var order models.Order
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&order, orderID).Error; err != nil {
+			return err
+		}
+		if order.UserID != userID {
+			return errOrderNotOwned
+		}
+		if order.Status == "cancelled" {
+			return errOrderCancelled
+		}
+		if order.Status != "pending" {
+			return errOrderNotPending
+		}
 
-    // Ambil ID order dari URL
-    orderID := context.Param("id")
+		var items []models.OrderItem
+		if err := tx.Where("order_id = ?", order.ID).Find(&items).Error; err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			return errOrderHasNoItems
+		}
 
-    // Database transaction
-    err := config.DB.Transaction(func(tx *gorm.DB) error {
-        var order models.Order
+		// Gabungkan jumlah per produk lalu kunci produk dengan urutan ID tetap.
+		quantities := make(map[uint]int, len(items))
+		for _, item := range items {
+			quantities[item.ProductID] += item.Quantity
+		}
+		productIDs := make([]uint, 0, len(quantities))
+		for productID := range quantities {
+			productIDs = append(productIDs, productID)
+		}
+		sort.Slice(productIDs, func(i, j int) bool {
+			return productIDs[i] < productIDs[j]
+		})
 
-        // Lock order agar tidak dibatalkan secara bersamaan
-        if err := tx.Clauses(clause.Locking{
-            Strength: "UPDATE",
-        }).First(&order, orderID).Error; err != nil {
-            return err
-        }
+		for _, productID := range productIDs {
+			var product models.Product
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&product, productID).Error; err != nil {
+				return err
+			}
+			product.Stock += quantities[productID]
+			if err := tx.Model(&product).Update("stock", product.Stock).Error; err != nil {
+				return err
+			}
+		}
 
-        // Pastikan order milik user yang login
-        if order.UserID != uid {
-            return errors.New("order tidak ditemukan")
-        }
+		return tx.Model(&order).Update("status", "cancelled").Error
+	})
 
-        // Pastikan order belum pernah dibatalkan
-        if order.Status == "cancelled" {
-            return errors.New("order sudah dibatalkan")
-        }
+	if err != nil {
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			context.JSON(http.StatusNotFound, gin.H{"error": "Order atau produk tidak ditemukan"})
+		case errors.Is(err, errOrderNotOwned):
+			context.JSON(http.StatusNotFound, gin.H{"error": "Order tidak ditemukan"})
+		case errors.Is(err, errOrderCancelled), errors.Is(err, errOrderNotPending):
+			context.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		case errors.Is(err, errOrderHasNoItems):
+			context.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		default:
+			context.JSON(http.StatusInternalServerError, gin.H{"error": "Gagal membatalkan order"})
+		}
+		return
+	}
 
-        // Pastikan hanya order pending yang bisa dibatalkan
-        if order.Status != "pending" {
-            return errors.New("order tidak dapat dibatalkan")
-        }
-
-        // Ambil dan lock produk
-        var product models.Product
-
-        if err := tx.Clauses(clause.Locking{
-            Strength: "UPDATE",
-        }).First(&product, order.ProductID).Error; err != nil {
-            return err
-        }
-
-        // Kembalikan stok produk
-        product.Stock += order.Quantity
-
-        if err := tx.Save(&product).Error; err != nil {
-            return err
-        }
-
-        // Update status order
-        if err := tx.Model(&order).Update(
-            "status", "cancelled",
-        ).Error; err != nil {
-            return err
-        }
-
-        return nil
-    })
-
-    // Penanganan error
-    if err != nil {
-        if errors.Is(err, gorm.ErrRecordNotFound) {
-            context.JSON(http.StatusNotFound, gin.H{
-                "error": "Order atau produk tidak ditemukan",
-            })
-            return
-        }
-
-        switch err.Error() {
-        case "order tidak ditemukan":
-            context.JSON(http.StatusNotFound, gin.H{
-                "error": "Order tidak ditemukan",
-            })
-
-        case "order sudah dibatalkan":
-            context.JSON(http.StatusBadRequest, gin.H{
-                "error": err.Error(),
-            })
-
-        case "order tidak dapat dibatalkan":
-            context.JSON(http.StatusBadRequest, gin.H{
-                "error": err.Error(),
-            })
-
-        default:
-            context.JSON(http.StatusInternalServerError, gin.H{
-                "error": "Gagal membatalkan order",
-            })
-        }
-
-        return
-    }
-
-    context.JSON(http.StatusOK, gin.H{
-        "message": "Order berhasil dibatalkan dan stok berhasil dikembalikan",
-    })
+	context.JSON(http.StatusOK, gin.H{
+		"message": "Order berhasil dibatalkan dan stok berhasil dikembalikan",
+	})
 }
