@@ -186,6 +186,7 @@ func GetAllOrderByUser(context *gin.Context) {
 	var orders []models.Order
 
 	userID, exists := context.Get("userID")
+	
 	if !exists {
 		context.JSON(http.StatusUnauthorized, gin.H{"error": "User tidak ditemukan"})
 		return

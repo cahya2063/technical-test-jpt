@@ -6,7 +6,7 @@ type Order struct {
 	gorm.Model
 	OrderCode string      `json:"orderCode"`
 	UserID    int         `json:"userId"`
-	User      User        `gorm:"foreignKey:UserID" json:"user"`
+	User      User        `gorm:"foreignKey:UserID" json:"-"`
 	Status    string      `gorm:"default:pending" json:"status"`
 	Items     []OrderItem `gorm:"foreignKey:OrderID" json:"items"`
 }
